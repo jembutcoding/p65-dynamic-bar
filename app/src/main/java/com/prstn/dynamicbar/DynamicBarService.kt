@@ -1,89 +1,116 @@
 package com.prstn.dynamicbar
 
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.PendingIntent
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.text.TextUtils
+import android.view.Display
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
-import android.view.animation.OvershootInterpolator
+import android.view.animation.DecelerateInterpolator
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 
 class DynamicBarService : NotificationListenerService() {
+    private val recent = LinkedHashMap<String, Long>()
 
-    private val allowedPackages = setOf(
-        "com.whatsapp",
-        "com.whatsapp.w4b",
-        "com.instagram.android"
-    )
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        BarState.connected = true
+    }
 
-    private var lastKey = ""
-    private var lastTime = 0L
+    override fun onListenerDisconnected() {
+        BarState.connected = false
+        recent.clear()
+        DynamicBarOverlay.dismiss()
+        // The user can request a rebind in the dashboard. No forced service loops.
+        super.onListenerDisconnected()
+    }
+
+    override fun onDestroy() {
+        BarState.connected = false
+        recent.clear()
+        DynamicBarOverlay.dismiss()
+        super.onDestroy()
+    }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         sbn ?: return
-        val pkg = sbn.packageName ?: return
-        if (!allowedPackages.contains(pkg)) return
+        val isWa = sbn.packageName == "com.whatsapp" || sbn.packageName == "com.whatsapp.w4b"
+        val isIg = sbn.packageName == "com.instagram.android"
+        if (!isWa && !isIg) return
+        val prefs = getSharedPreferences(DynamicBarOverlay.PREFS_NAME, MODE_PRIVATE)
+        if (!prefs.getBoolean(DynamicBarOverlay.KEY_ENABLED, true)) return
+        if (!prefs.getBoolean(if (isWa) DynamicBarOverlay.KEY_WA else DynamicBarOverlay.KEY_IG, true)) return
 
-        val notification = sbn.notification ?: return
-
-        // Lewati notifikasi ongoing, progress bar, atau ringkasan grup
-        if (sbn.isOngoing) return
-        if (notification.category == Notification.CATEGORY_PROGRESS) return
-        if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
-
-        val extras = notification.extras ?: return
+        val n = sbn.notification ?: return
+        if (sbn.isOngoing || n.category == Notification.CATEGORY_PROGRESS ||
+            (n.flags and Notification.FLAG_GROUP_SUMMARY) != 0 || n.visibility == Notification.VISIBILITY_SECRET) return
+        val extras = n.extras ?: return
+        val appName = when (sbn.packageName) {
+            "com.whatsapp.w4b" -> "WhatsApp Business"
+            "com.whatsapp" -> "WhatsApp"
+            else -> "Instagram"
+        }
         val sender = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
         val message = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+            .ifEmpty { extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty() }
         if (sender.isEmpty() && message.isEmpty()) return
+        if (message.equals("Checking for new messages", true) ||
+            message.equals("Memeriksa pesan baru", true)) return
 
-        // Lewati teks sinkronisasi bawaan WA
-        if (message.equals("Checking for new messages", ignoreCase = true) ||
-            message.equals("Memeriksa pesan baru", ignoreCase = true)
-        ) return
+        // Deduplicate repeat callbacks, not distinct new messages; bounded, RAM only.
+        val now = SystemClock.elapsedRealtime()
+        recent.entries.removeAll { now - it.value >= 2500L }
+        val key = sbn.key + "|" + sender.hashCode() + "|" + message.hashCode()
+        if (recent.containsKey(key)) return
+        recent[key] = now
+        if (recent.size > 64) recent.remove(recent.keys.first())
 
-        // Cegah duplikat spam dalam 2 detik
-        val now = System.currentTimeMillis()
-        val currentKey = "$pkg|$sender|$message"
-        if (currentKey == lastKey && now - lastTime < 2000L) return
-        lastKey = currentKey
-        lastTime = now
-
-        val isWa = pkg.startsWith("com.whatsapp")
-        val appType = if (isWa) "WA" else "IG"
-        val appName = if (isWa) "WhatsApp" else "Instagram"
-
+        val icon = try { n.smallIcon?.loadDrawable(this) } catch (_: RuntimeException) { null }
         DynamicBarOverlay.show(
             context = this,
-            appType = appType,
+            appType = if (isWa) "WA" else "IG",
             appName = appName,
-            sender = if (sender.isNotEmpty()) sender else appName,
+            sender = sender.ifEmpty { appName },
             message = message,
-            contentIntent = notification.contentIntent
+            contentIntent = n.contentIntent,
+            icon = icon
         )
     }
 }
 
 object DynamicBarOverlay {
-
     const val PREFS_NAME = "p65_bar_prefs"
     const val KEY_OFFSET_Y = "offset_y_dp"
+    const val KEY_DURATION = "duration_s"
+    const val KEY_ENABLED = "enabled"
+    const val KEY_WA = "whatsapp_enabled"
+    const val KEY_IG = "instagram_enabled"
+    const val KEY_MESSAGE = "message_preview_enabled"
 
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val main = Handler(Looper.getMainLooper())
     private var currentView: View? = null
-    private var hideRunnable: Runnable? = null
+    private var windowManager: WindowManager? = null
+    private var hideTask: Runnable? = null
+    private var privacyTask: Runnable? = null
 
     fun show(
         context: Context,
@@ -91,223 +118,213 @@ object DynamicBarOverlay {
         appName: String,
         sender: String,
         message: String,
-        contentIntent: PendingIntent? = null
+        contentIntent: PendingIntent? = null,
+        icon: Drawable? = null,
+        isPreview: Boolean = false,
+        onResult: ((String) -> Unit)? = null
     ) {
-        val appContext = context.applicationContext
-        if (!Settings.canDrawOverlays(appContext)) return
-
-        mainHandler.post {
-            val wm = appContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-            removeImmediately(wm)
-
-            val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val offsetDp = prefs.getInt(KEY_OFFSET_Y, 8)
-            val screenWidth = appContext.resources.displayMetrics.widthPixels
-
-            val pill = buildPillView(appContext, wm, screenWidth, appType, appName, sender, message, contentIntent)
-
-            val params = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                PixelFormat.TRANSLUCENT
-            ).apply {
-                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                y = dp(appContext, offsetDp)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    layoutInDisplayCutoutMode =
-                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-                }
+        val app = context.applicationContext
+        main.post {
+            fun result(text: String) {
+                BarState.lastOverlay = text
+                onResult?.invoke(text)
             }
-
+            if (!Settings.canDrawOverlays(app)) {
+                result("Gagal: izin overlay belum aktif.")
+                return@post
+            }
+            if (privateScreen(app)) {
+                result("Ditunda: layar mati atau terkunci.")
+                return@post
+            }
+            val prefs = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            if (!isPreview && !prefs.getBoolean(KEY_ENABLED, true)) return@post
+            removeImmediately()
             try {
+                val windowContext = if (Build.VERSION.SDK_INT >= 30) {
+                    val display = requireNotNull(app.getSystemService(DisplayManager::class.java)
+                        ?.getDisplay(Display.DEFAULT_DISPLAY))
+                    app.createDisplayContext(display).createWindowContext(
+                        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null
+                    )
+                } else app
+                val wm = requireNotNull(windowContext.getSystemService(WindowManager::class.java))
+                val screenWidth = if (Build.VERSION.SDK_INT >= 30) wm.currentWindowMetrics.bounds.width()
+                    else windowContext.resources.displayMetrics.widthPixels
+                val reserved = dp(windowContext, 24)
+                val available = (screenWidth - reserved).coerceAtLeast(dp(windowContext, 160))
+                val width = minOf(available, dp(windowContext, 360))
+                val showContent = prefs.getBoolean(KEY_MESSAGE, true)
+                val pill = buildPill(
+                    windowContext, appType, appName,
+                    if (showContent) sender else "Notifikasi baru",
+                    if (showContent) message else "Isi pesan disembunyikan",
+                    contentIntent, icon
+                )
+                val params = WindowManager.LayoutParams(
+                    width, WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                    y = dp(windowContext, prefs.getInt(KEY_OFFSET_Y, 8).coerceIn(0, 96))
+                    if (Build.VERSION.SDK_INT >= 28) {
+                        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                    }
+                }
                 wm.addView(pill, params)
                 currentView = pill
-
+                windowManager = wm
                 pill.alpha = 0f
-                pill.scaleX = 0.45f
-                pill.scaleY = 0.65f
-                pill.animate()
-                    .alpha(1f)
-                    .scaleX(1f)
-                    .scaleY(1f)
-                    .setDuration(280L)
-                    .setInterpolator(OvershootInterpolator(1.15f))
-                    .start()
+                pill.scaleX = 0.83f
+                pill.scaleY = 0.83f
+                pill.translationY = -dp(windowContext, 10).toFloat()
+                pill.animate().alpha(1f).scaleX(1f).scaleY(1f).translationY(0f)
+                    .setDuration(230L).setInterpolator(DecelerateInterpolator()).start()
 
-                val runnable = Runnable { hideAnimated(wm, pill) }
-                hideRunnable = runnable
-                mainHandler.postDelayed(runnable, 4500L)
-            } catch (_: Exception) {
-                currentView = null
+                val hide = Runnable { hideAnimated(pill) }
+                hideTask = hide
+                main.postDelayed(hide, prefs.getInt(KEY_DURATION, 5).coerceIn(2, 10) * 1000L)
+                val guard = object : Runnable {
+                    override fun run() {
+                        if (currentView !== pill) return
+                        if (privateScreen(app) || !Settings.canDrawOverlays(app)) removeImmediately()
+                        else main.postDelayed(this, 150)
+                    }
+                }
+                privacyTask = guard
+                main.post(guard)
+                result("Overlay diterima WindowManager.")
+            } catch (_: SecurityException) {
+                removeImmediately()
+                result("Gagal: Android menolak akses overlay.")
+            } catch (_: WindowManager.BadTokenException) {
+                removeImmediately()
+                result("Gagal: window/token overlay ditolak Android.")
+            } catch (_: RuntimeException) {
+                removeImmediately()
+                result("Gagal: overlay tidak dapat ditampilkan.")
             }
         }
     }
 
-    private fun buildPillView(
+    private fun privateScreen(context: Context): Boolean {
+        val locked = context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false
+        val awake = context.getSystemService(PowerManager::class.java)?.isInteractive == true
+        return locked || !awake
+    }
+
+    private fun buildPill(
         context: Context,
-        wm: WindowManager,
-        screenWidth: Int,
         appType: String,
         appName: String,
         sender: String,
         message: String,
-        contentIntent: PendingIntent?
+        pending: PendingIntent?,
+        icon: Drawable?
     ): View {
+        val accent = Color.parseColor(if (appType == "IG") "#F5A6CF" else "#68DFC5")
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            minimumWidth = dp(context, 230)
-            setPadding(dp(context, 12), dp(context, 9), dp(context, 12), dp(context, 9))
-            elevation = dp(context, 10).toFloat()
             background = GradientDrawable().apply {
-                cornerRadius = dp(context, 30).toFloat()
-                setColor(Color.parseColor("#08080A"))
-                setStroke(dp(context, 1), Color.parseColor("#2E2E36"))
+                setColor(Color.parseColor("#101820"))
+                cornerRadius = dp(context, 27).toFloat()
+                setStroke(dp(context, 1), Color.parseColor("#445663"))
             }
-            setOnClickListener {
-                try {
-                    contentIntent?.send()
-                } catch (_: Exception) {
+            setPadding(dp(context, 12), dp(context, 10), dp(context, 8), dp(context, 10))
+            elevation = dp(context, 12).toFloat()
+            if (pending != null) setOnClickListener {
+                if (!privateScreen(context)) {
+                    try { pending.send() } catch (_: PendingIntent.CanceledException) { }
+                    catch (_: SecurityException) { }
                 }
-                hideAnimated(wm, this)
+                hideAnimated(this)
             }
         }
-
-        // Badge ikon bulat WA / IG
-        val badgeBg = if (appType == "IG") {
-            GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                intArrayOf(
-                    Color.parseColor("#F58529"),
-                    Color.parseColor("#DD2A7B"),
-                    Color.parseColor("#8134AF")
-                )
-            ).apply { shape = GradientDrawable.OVAL }
-        } else {
-            GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(if (appType == "WA") Color.parseColor("#25D366") else Color.parseColor("#3B82F6"))
-            }
+        val avatarBg = GradientDrawable().apply {
+            cornerRadius = dp(context, 14).toFloat()
+            setColor(Color.parseColor(if (appType == "IG") "#47263E" else "#183A35"))
         }
-
-        val badge = TextView(context).apply {
-            text = appType
-            textSize = 11f
+        val avatar: View = if (icon != null) ImageView(context).apply {
+            background = avatarBg
+            setPadding(dp(context, 9), dp(context, 9), dp(context, 9), dp(context, 9))
+            setImageDrawable(icon)
+            setColorFilter(accent)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            contentDescription = appName
+        } else TextView(context).apply {
+            text = appType; textSize = 12f
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            background = badgeBg
-            layoutParams = LinearLayout.LayoutParams(dp(context, 32), dp(context, 32))
+            setTextColor(accent); gravity = Gravity.CENTER
+            background = avatarBg
         }
-        root.addView(badge)
-
-        // Kolom teks pengirim + isi pesan
-        val maxTextWidth = (screenWidth * 0.62f).toInt()
-        val textCol = LinearLayout(context).apply {
+        root.addView(avatar, LinearLayout.LayoutParams(dp(context, 40), dp(context, 40)))
+        val content = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                setMargins(dp(context, 10), 0, dp(context, 8), 0)
-            }
+            setPadding(dp(context, 11), 0, dp(context, 5), 0)
         }
-
-        val headerRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        val senderView = TextView(context).apply {
-            text = sender
-            textSize = 13f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.WHITE)
+        fun label(value: String, size: Float, color: Int, bold: Boolean = false) = TextView(context).apply {
+            text = value
+            textSize = size
+            setTextColor(color)
             maxLines = 1
-            maxWidth = maxTextWidth
             ellipsize = TextUtils.TruncateAt.END
+            if (bold) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         }
-        headerRow.addView(senderView)
-
-        val tagView = TextView(context).apply {
-            text = " • $appName"
-            textSize = 10f
-            setTextColor(Color.parseColor("#8E8E98"))
-            maxLines = 1
-        }
-        headerRow.addView(tagView)
-        textCol.addView(headerRow)
-
-        if (message.isNotEmpty()) {
-            val msgView = TextView(context).apply {
-                text = message
-                textSize = 12f
-                setTextColor(Color.parseColor("#D4D4DC"))
-                maxLines = 1
-                maxWidth = maxTextWidth + dp(context, 40)
-                ellipsize = TextUtils.TruncateAt.END
-            }
-            textCol.addView(msgView)
-        }
-        root.addView(textCol)
-
-        // Tombol tutup cepat
-        val closeBtn = TextView(context).apply {
+        content.addView(label(appName, 11f, accent, true))
+        content.addView(label(sender, 15f, Color.WHITE, true))
+        if (message.isNotBlank()) content.addView(label(message, 13f, Color.parseColor("#C1D0D8")).apply {
+            maxLines = 2
+        })
+        root.addView(content, LinearLayout.LayoutParams(0, -2, 1f))
+        root.addView(TextView(context).apply {
             text = "×"
-            textSize = 16f
-            setTextColor(Color.parseColor("#9A9AA6"))
+            textSize = 23f
+            contentDescription = "Tutup notifikasi"
             gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(dp(context, 24), dp(context, 24))
-            setOnClickListener {
-                hideAnimated(wm, root)
-            }
-        }
-        root.addView(closeBtn)
-
+            setTextColor(Color.parseColor("#B2C0C9"))
+            setOnClickListener { hideAnimated(root) }
+        }, LinearLayout.LayoutParams(dp(context, 44), dp(context, 44)))
         return root
     }
 
-    private fun hideAnimated(wm: WindowManager, target: View) {
-        if (currentView !== target) return
-        hideRunnable?.let { mainHandler.removeCallbacks(it) }
-        hideRunnable = null
-
-        target.animate().cancel()
-        target.animate()
-            .alpha(0f)
-            .scaleX(0.55f)
-            .scaleY(0.65f)
-            .setDuration(180L)
-            .withEndAction {
-                if (currentView === target) {
-                    try {
-                        wm.removeView(target)
-                    } catch (_: Exception) {
-                    }
-                    currentView = null
-                }
-            }
-            .start()
+    fun dismiss() {
+        main.post { removeImmediately() }
     }
 
-    private fun removeImmediately(wm: WindowManager) {
-        hideRunnable?.let { mainHandler.removeCallbacks(it) }
-        hideRunnable = null
-        currentView?.let { view ->
-            view.animate().cancel()
-            try {
-                wm.removeView(view)
-            } catch (_: Exception) {
-            }
-            currentView = null
+    private fun cancelTasks() {
+        hideTask?.let { main.removeCallbacks(it) }
+        privacyTask?.let { main.removeCallbacks(it) }
+        hideTask = null
+        privacyTask = null
+    }
+
+    private fun hideAnimated(target: View) {
+        if (currentView !== target) return
+        hideTask?.let { main.removeCallbacks(it) }
+        hideTask = null
+        // Keep the privacy guard active until the window is fully removed.
+        target.animate().cancel()
+        target.animate().alpha(0f).scaleX(0.87f).scaleY(0.87f)
+            .setDuration(160L).withEndAction {
+                if (currentView === target) removeImmediately()
+            }.start()
+    }
+
+    private fun removeImmediately() {
+        cancelTasks()
+        val target = currentView
+        val wm = windowManager
+        currentView = null
+        windowManager = null
+        if (target != null) {
+            target.animate().cancel()
+            try { wm?.removeViewImmediate(target) } catch (_: RuntimeException) { }
         }
     }
 
-    private fun dp(context: Context, value: Int): Int {
-        return (value * context.resources.displayMetrics.density).toInt()
-    }
+    private fun dp(context: Context, value: Int) = (value * context.resources.displayMetrics.density + 0.5f).toInt()
 }
