@@ -25,10 +25,14 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.view.Display
 import android.view.Gravity
+import android.view.GestureDetector
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.animation.PathInterpolator
 import android.widget.ImageView
+import android.text.TextUtils
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -49,7 +53,11 @@ class DynamicBarService : NotificationListenerService() {
     private var screenReceiverRegistered = false
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == Intent.ACTION_SCREEN_OFF) DynamicBarOverlay.dismiss()
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> DynamicBarOverlay.dismiss()
+                Intent.ACTION_POWER_CONNECTED, Intent.ACTION_POWER_DISCONNECTED, Intent.ACTION_BATTERY_LOW ->
+                    context?.let { LiveActivities.battery(it, intent?.action.orEmpty()) }
+            }
         }
     }
 
@@ -58,7 +66,11 @@ class DynamicBarService : NotificationListenerService() {
         BarState.connected = true
         if (!screenReceiverRegistered) {
             try {
-                val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
+                val filter = IntentFilter(Intent.ACTION_SCREEN_OFF).apply {
+                    addAction(Intent.ACTION_POWER_CONNECTED)
+                    addAction(Intent.ACTION_POWER_DISCONNECTED)
+                    addAction(Intent.ACTION_BATTERY_LOW)
+                }
                 if (Build.VERSION.SDK_INT >= 33) registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
                 else registerReceiver(screenReceiver, filter)
                 screenReceiverRegistered = true
@@ -135,6 +147,9 @@ object DynamicBarOverlay {
     const val KEY_CAMERA = "camera_alignment"
     const val KEY_ANIMATION = "entry_animation"
     const val KEY_QUEUE = "queue_stays_visible"
+    const val KEY_GESTURES = "gestures_enabled"
+    const val KEY_HAPTIC = "gestures_haptic"
+    const val KEY_ANIMATION_SPEED = "animation_ms"
     const val KEY_DURATION = "duration_s"
     const val KEY_ENABLED = "enabled"
     const val KEY_WA = "whatsapp_enabled"
@@ -142,7 +157,7 @@ object DynamicBarOverlay {
     const val KEY_MESSAGE = "message_preview_enabled"
     val animationLabels = listOf("Pop-up dari kamera", "Meluncur ke kiri", "Meluncur ke kanan", "Melebar dari tengah", "Fade lembut")
 
-    private enum class Mode { HIDDEN, POPUP, COMPACT, EXPANDED, REPLY }
+    private enum class Mode { HIDDEN, POPUP, COMPACT, EXPANDED, REPLY, LIVE }
     private val main = Handler(Looper.getMainLooper())
     private val queue = LinkedHashMap<String, InboxItem>()
     private val demo = LinkedHashMap<String, InboxItem>()
@@ -152,6 +167,8 @@ object DynamicBarOverlay {
     private var manager: WindowManager? = null
     private var hideTask: Runnable? = null
     private var privacyTask: Runnable? = null
+    private var liveTask: Runnable? = null
+    private var liveCard: LiveCard? = null
     private fun entries() = if (demoMode) demo else queue
     private fun prefs(context: Context) = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -207,15 +224,35 @@ object DynamicBarOverlay {
             present(app, Mode.POPUP, true) { Toast.makeText(app, it, Toast.LENGTH_SHORT).show() }
         }
     }
+    fun showLive(context: Context, card: LiveCard, manual: Boolean) {
+        val app = context.applicationContext
+        main.post {
+            if (privateScreen(app) || !Settings.canDrawOverlays(app) || !prefs(app).getBoolean(KEY_ENABLED, true)) {
+                if (manual) Toast.makeText(app, "Aktifkan Dynamic Bar dan izin overlay.", Toast.LENGTH_SHORT).show()
+                return@post
+            }
+            if (mode != Mode.HIDDEN && mode != Mode.LIVE) {
+                if (manual) Toast.makeText(app, "Tutup antrean notifikasi dahulu.", Toast.LENGTH_SHORT).show()
+                return@post
+            }
+            if (card.requiresListener && !PermissionState.listenerGranted(app)) return@post
+            liveCard = card
+            present(app, Mode.LIVE, mode == Mode.HIDDEN)
+        }
+    }
+    fun dismissLive(title: String) {
+        main.post { if (mode == Mode.LIVE && liveCard?.title == title) clear() }
+    }
     fun dismiss() { main.post { clear() } }
     private fun clear() {
         removeWindow()
-        queue.clear(); demo.clear(); demoMode = false
+        queue.clear(); demo.clear(); demoMode = false; liveCard = null
         mode = Mode.HIDDEN
     }
     private fun removeWindow() {
         hideTask?.let { main.removeCallbacks(it) }; hideTask = null
         privacyTask?.let { main.removeCallbacks(it) }; privacyTask = null
+        liveTask?.let { main.removeCallbacks(it) }; liveTask = null
         val old = view
         val wm = manager
         view = null; manager = null
@@ -227,7 +264,8 @@ object DynamicBarOverlay {
         fun result(text: String) { BarState.lastOverlay = text; callback?.invoke(text) }
         if (!Settings.canDrawOverlays(app)) { clear(); result("Gagal: izin overlay belum aktif."); return }
         if (privateScreen(app)) { clear(); result("Ditunda: layar mati atau terkunci."); return }
-        if (entries().isEmpty()) { clear(); return }
+        if ((next == Mode.LIVE && liveCard == null) || (next != Mode.LIVE && entries().isEmpty())) { clear(); return }
+        if (next != Mode.LIVE) liveCard = null
         val p = prefs(app)
         removeWindow()
         mode = next
@@ -244,6 +282,7 @@ object DynamicBarOverlay {
             val content = when (next) {
                 Mode.EXPANDED -> expanded(context, app, style)
                 Mode.COMPACT -> compact(context, app, style)
+                Mode.LIVE -> livePanel(context, requireNotNull(liveCard), style)
                 else -> popup(context, app, style)
             }
             val camera = p.getBoolean(KEY_CAMERA, true)
@@ -280,6 +319,7 @@ object DynamicBarOverlay {
                 Mode.POPUP -> p.getInt(KEY_DURATION, 5).coerceIn(2, 10) * 1000L
                 Mode.COMPACT -> 30000L
                 Mode.EXPANDED -> 60000L
+                Mode.LIVE -> liveCard?.timeoutMs ?: 8000L
                 else -> 5000L
             }
             val task = Runnable {
@@ -293,7 +333,8 @@ object DynamicBarOverlay {
                 override fun run() {
                     if (view !== content) return
                     if (privateScreen(app) || !Settings.canDrawOverlays(app) ||
-                        (!demoMode && (!PermissionState.listenerGranted(app) || !p.getBoolean(KEY_ENABLED, true)))) clear()
+                        (!demoMode && (!p.getBoolean(KEY_ENABLED, true) ||
+                            (next != Mode.LIVE || liveCard?.requiresListener == true) && !PermissionState.listenerGranted(app)))) clear()
                     else main.postDelayed(this, 250L)
                 }
             }
@@ -315,7 +356,8 @@ object DynamicBarOverlay {
             3 -> { target.scaleX = 0.22f; target.scaleY = 0.85f }
         }
         target.animate().alpha(1f).scaleX(1f).scaleY(1f).translationX(0f).translationY(0f)
-            .setDuration(370L).setInterpolator(PathInterpolator(0.18f, 1f, 0.30f, 1f)).start()
+            .setDuration(prefs(context).getInt(KEY_ANIMATION_SPEED, 370).coerceIn(180, 650).toLong())
+            .setInterpolator(PathInterpolator(0.18f, 1f, 0.30f, 1f)).start()
     }
     private fun closeAnimated(target: View) {
         if (view !== target) return
@@ -337,10 +379,12 @@ object DynamicBarOverlay {
         val (title, msg) = visibleText(app, first)
         return LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            addView(GlassNotificationView(c, first.source.short, first.source.name, title, msg, style, first.icon,
+            val primary = GlassNotificationView(c, first.source.short, first.source.name, title, msg, style, first.icon,
                 onOpen = { present(app, Mode.EXPANDED, false) },
                 onClose = if (list.size == 1) ({ _: View -> removeLocal(app, first.key) }) else null
-            ), LinearLayout.LayoutParams(0, -2, 1f))
+            )
+            attachGestures(primary, app, first)
+            addView(primary, LinearLayout.LayoutParams(0, -2, 1f))
             if (list.size > 1) {
                 val side = LinearLayout(c).apply {
                     orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
@@ -356,6 +400,78 @@ object DynamicBarOverlay {
             }
         }
     }
+    private fun attachGestures(target: View, app: Context, item: InboxItem) {
+        if (!prefs(app).getBoolean(KEY_GESTURES, true)) return
+        fun haptic() {
+            if (prefs(app).getBoolean(KEY_HAPTIC, true)) target.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        }
+        val detector = GestureDetector(target.context, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent): Boolean = true
+            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                if (!target.isAttachedToWindow) return false
+                haptic(); target.performClick(); return true
+            }
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                if (!target.isAttachedToWindow) return false
+                haptic()
+                if (item.open != null) openItem(app, item.key) else present(app, Mode.EXPANDED, false)
+                return true
+            }
+            override fun onLongPress(e: MotionEvent) { if (target.isAttachedToWindow) { haptic(); present(app, Mode.EXPANDED, false) } }
+            override fun onFling(e1: MotionEvent?, e2: MotionEvent, velocityX: Float, velocityY: Float): Boolean {
+                if (e1 == null || !target.isAttachedToWindow) return false
+                val dx = e2.x - e1.x; val dy = e2.y - e1.y
+                val limit = dp(target.context, 35)
+                if (dy < -limit && kotlin.math.abs(dy) > kotlin.math.abs(dx)) {
+                    haptic(); clear(); return true
+                }
+                if (kotlin.math.abs(dx) > limit && kotlin.math.abs(dx) > kotlin.math.abs(dy)) {
+                    val q = entries()
+                    if (q.size > 1) {
+                        val data = q.values.toList()
+                        val shifted = if (dx < 0) data.drop(1) + data.first() else listOf(data.last()) + data.dropLast(1)
+                        q.clear(); shifted.forEach { q[it.key] = it }
+                        haptic(); present(app, Mode.POPUP, false)
+                    }
+                    return true
+                }
+                return false
+            }
+        })
+        target.setOnTouchListener { _, event -> detector.onTouchEvent(event); true }
+    }
+
+    private fun livePanel(c: Context, card: LiveCard, style: GlassAppearance): View {
+        val root = LinearLayout(c).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(c, 14), dp(c, 10), dp(c, 14), dp(c, 10))
+            background = LiquidGlassDrawable(c.resources.displayMetrics.density, style.accent("WA"), style)
+        }
+        val header = LinearLayout(c).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        header.addView(label(c, card.title, 13f, true).apply { setTextColor(style.accent("WA")) }, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(action(c, "×") { clear() }, LinearLayout.LayoutParams(dp(c, 44), dp(c, 40)))
+        root.addView(header)
+        val detail = label(c, card.value(), if (card.title == "Now Playing") 15f else 25f, true).apply {
+            maxLines = 2; ellipsize = TextUtils.TruncateAt.END
+        }
+        root.addView(detail)
+        if (card.actions.isNotEmpty()) {
+            val controls = LinearLayout(c).apply { orientation = LinearLayout.HORIZONTAL }
+            card.actions.forEach { a ->
+                controls.addView(action(c, a.label) { a.run(); if (view === root) detail.text = card.value() },
+                    LinearLayout.LayoutParams(0, dp(c, 44), 1f).apply { topMargin = dp(c, 8); rightMargin = dp(c, 3) })
+            }
+            root.addView(controls)
+        }
+        val task = object : Runnable {
+            override fun run() {
+                if (view !== root) return
+                detail.text = card.value(); main.postDelayed(this, 1000L)
+            }
+        }
+        liveTask = task; main.postDelayed(task, 1000L)
+        return root
+    }
+
     private fun compact(c: Context, app: Context, style: GlassAppearance): View {
         val list = entries().values.toList()
         return LinearLayout(c).apply {

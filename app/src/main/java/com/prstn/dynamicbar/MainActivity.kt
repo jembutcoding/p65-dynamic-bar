@@ -78,7 +78,7 @@ class MainActivity : Activity() {
         val nav = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             addView(row().apply {
-                listOf("Dynamic Bar", "Tema", "Warna", "Notifikasi", "Widget", "Izin").forEach { name ->
+                listOf("Dynamic Bar", "Tema", "Warna", "Notifikasi", "Live Activity", "Widget", "Lock Screen", "Izin").forEach { name ->
                     addView(button(name, false) {
                         targets[name]?.let { target ->
                             val rect = Rect(0, 0, target.width, target.height)
@@ -184,17 +184,26 @@ class MainActivity : Activity() {
         style.addView(switch("Sejajarkan ke area kamera", DynamicBarOverlay.KEY_CAMERA, true))
         style.addView(text("P65: pusat layar sebagai cadangan. Android dapat membatasi area kamera/status bar.", 12f, muted))
         style.addView(choice("Animasi masuk", DynamicBarOverlay.KEY_ANIMATION, DynamicBarOverlay.animationLabels) {}, lp(8))
+        style.addView(slider("Durasi animasi", DynamicBarOverlay.KEY_ANIMATION_SPEED, 370, 650, 180, " ms"), lp(5))
         style.addView(slider("Jarak dari atas", DynamicBarOverlay.KEY_OFFSET_Y, 8, 96, 0, " dp"), lp(8))
         style.addView(slider("Geser kiri / kanan", DynamicBarOverlay.KEY_OFFSET_X, 0, 60, -60, " dp"), lp(5))
         line(style)
         style.addView(slider("Durasi notifikasi", DynamicBarOverlay.KEY_DURATION, 5, 10, 2, " detik"))
         line(style)
         style.addView(switch("Antrean ikon setelah pop-up", DynamicBarOverlay.KEY_QUEUE, true))
+        style.addView(switch("Gestur interaktif", DynamicBarOverlay.KEY_GESTURES, true))
+        style.addView(switch("Getaran sentuhan", DynamicBarOverlay.KEY_HAPTIC, true))
+        style.addView(text("Tap: antrean • Dua tap: buka aplikasi • Tahan: perluas • Geser kiri/kanan: pilih pesan • Geser atas: tutup.", 12f, muted), lp(5))
         val sourceButton = button("Pilih aplikasi notifikasi (${AppSources.selected(prefs).size})", false) {}
         sourceButton.setOnClickListener { chooseSources(sourceButton) }
         targets["Notifikasi"] = sourceButton
         style.addView(sourceButton, lp(8))
         style.addView(text("Sentuh bar untuk membuka antrean, lalu pilih Balas langsung jika tersedia.", 12f, muted), lp(6))
+        style.addView(button("Matikan spanduk bawaan (panduan)", false) {
+            AlertDialog.Builder(this).setTitle("Notifikasi tanpa spanduk")
+                .setMessage("Pada itel P65: Pengaturan → Aplikasi → pilih aplikasi → Notifikasi → Spanduk OFF. Jangan mematikan Izinkan notifikasi, karena Dynamic Bar memerlukannya.")
+                .setPositiveButton("Mengerti", null).show()
+        }, lp(6))
         style.addView(switch("Tampilkan isi pesan", DynamicBarOverlay.KEY_MESSAGE, true) { DynamicBarOverlay.dismiss() })
         style.addView(text("Bar otomatis disembunyikan saat layar terkunci.", 12f, muted), lp(5))
         style.addView(button("Reset posisi & durasi", false) {
@@ -203,6 +212,28 @@ class MainActivity : Activity() {
             recreate()
         }, lp(12))
         root.addView(style, lp(10))
+
+        section(root, "Live Activity", "Informasi perangkat dan aktivitas singkat di Dynamic Bar.")
+        val live = card()
+        targets["Live Activity"] = live
+        live.addView(switch("Pop-up pengisian & baterai lemah", LiveActivities.KEY_POWER, true))
+        live.addView(button("Tes status baterai", false) { LiveActivities.battery(this, manual = true) }, lp(6))
+        live.addView(button("Mulai timer", true) {
+            val minutes = intArrayOf(1, 3, 5, 10, 15, 30, 60)
+            AlertDialog.Builder(this).setTitle("Durasi timer")
+                .setItems(minutes.map { "$it menit" }.toTypedArray()) { _, choice ->
+                    LiveActivities.startTimer(this, minutes[choice])
+                }.setNegativeButton("Batal", null).show()
+        }, lp(7))
+        live.addView(button("Tampilkan timer aktif", false) { LiveActivities.showTimer(this) }, lp(5))
+        live.addView(button("Hentikan timer", false) {
+            LiveActivities.stopTimer()
+            Toast.makeText(this, "Timer dihentikan.", Toast.LENGTH_SHORT).show()
+        }, lp(5))
+        live.addView(button("Buka stopwatch", false) { LiveActivities.showStopwatch(this) }, lp(5))
+        live.addView(button("Kontrol musik aktif", false) { LiveActivities.showMusic(this) }, lp(5))
+        live.addView(text("Timer dan stopwatch berjalan selama proses aplikasi aktif. Kontrol musik mengikuti MediaSession aplikasi pemutar yang sedang aktif.", 12f, muted), lp(8))
+        root.addView(live, lp(10))
 
         section(root, "Widget Liquid Glass", "Tambahkan widget asli ke layar utama itel P65.")
         val widgets = card()
@@ -213,6 +244,16 @@ class MainActivity : Activity() {
         widgets.addView(text("Jika tombol pin tidak didukung launcher, tahan layar utama, buka Widget, lalu pilih P65. Widget baterai bisa disentuh untuk refresh.", 12f, muted), lp(9))
         root.addView(widgets, lp(10))
 
+        section(root, "Liquid Clock", "Jam kustom di atas wallpaper layar utama atau layar kunci jika didukung itel OS.")
+        val clockCard = card()
+        targets["Lock Screen"] = clockCard
+        clockCard.addView(text("Clock Wallpaper Studio", 18f, white, true))
+        clockCard.addView(text("Pilih foto, font, warna, posisi, ukuran, dan layer objek transparan untuk efek kedalaman.", 13f, muted), lp(7))
+        clockCard.addView(button("Buka editor jam wallpaper", true) {
+            startActivity(Intent(this, ClockEditorActivity::class.java))
+        }, lp(12))
+        root.addView(clockCard, lp(10))
+
         section(root, "Diagnostik", "Gunakan hasil tes untuk membedakan masalah izin dan layanan.")
         val diag = card()
         diagnostic = text("", 13f, muted)
@@ -222,7 +263,7 @@ class MainActivity : Activity() {
         }, lp(12))
         diag.addView(text("Jika layanan sering terputus, periksa pembatasan baterai dan aktivitas latar belakang di Info aplikasi. Opsi ini tidak mengubah izin secara otomatis.", 12f, muted), lp(8))
         root.addView(diag, lp(10))
-        root.addView(text("P65 Liquid Suite  •  v2.0 beta", 12f, muted).apply { gravity = Gravity.CENTER }, lp(26))
+        root.addView(text("P65 Liquid Suite  •  v2.1 beta", 12f, muted).apply { gravity = Gravity.CENTER }, lp(26))
         scroll.addView(root)
         setContentView(scroll)
         updateStatuses()

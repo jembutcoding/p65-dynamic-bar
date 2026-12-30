@@ -1,8 +1,8 @@
-# P65 Liquid Suite 2.0 beta — khusus itel P65
+# P65 Liquid Suite 2.1 beta — khusus itel P65
 
 Berbasis versi 1.2 yang sebelumnya diuji pengguna. Pengembangan Android Kotlin untuk menampilkan notifikasi pengguna secara lokal, dengan desain Liquid Glass original. ID paket dan nama komponen listener tetap `com.prstn.dynamicbar` dan `.DynamicBarService` agar alur izin tetap kompatibel.
 
-## Fitur beta
+## Fitur yang diteruskan dari v2.0
 - Lima opsi animasi: pop-up dari kamera, slide kiri, slide kanan, melebar dari tengah, dan fade. Posisi mengikuti cutout tengah bila diketahui; atur offset X/Y dan nonaktifkan penempatan area kamera jika firmware membatasi.
 - Delapan tema Liquid Glass dan pilihan warna aksen HEX; slider kilau dan kepekatan, pratinjau menggunakan komponen overlay yang sama.
 - Pemilih aplikasi notifikasi (launcher apps dan aplikasi populer). WhatsApp/Instagram default mengikuti pengaturan lama; hanya sumber yang dipilih diproses.
@@ -36,3 +36,33 @@ Berbasis versi 1.2 yang sebelumnya diuji pengguna. Pengembangan Android Kotlin u
 - Tekan Balas langsung pada sumber yang mendukung, tulis pesan, dan kirim; periksa penerima benar. Uji pembatalan, layar terkunci, notifikasi dihapus saat menulis, serta izin dicabut.
 - Pin ketiga widget, cocokkan jam/tanggal/baterai, ganti tema dan sentuh baterai untuk refresh.
 - Uji layar mati, pengaturan privasi, jeda, koneksi ulang. Tidak boleh menyimpan isi notifikasi ke disk.
+
+## P65 Liquid Suite v2.1 Beta
+Upgrade dari versi 2.0 yang sebelumnya berjalan di itel P65. Paket dan alur izin Android tetap sama.
+
+### Liquid Clock / wallpaper layar kunci
+- Buka tab **Lock Screen** > **Buka editor jam wallpaper**.
+- Pilih foto latar sendiri atau latar abstrak bawaan. Enam font, empat gaya (Solid, Soft Glass, Outline, Gradient), palet warna/HEX, ukuran, posisi horizontal/vertikal, kepekatan, tanggal, 12/24 jam dan tingkat penggelapan.
+- Layer kedalaman opsional: pilih PNG objek transparan yang memiliki framing sama dengan foto latar. Jam dirender di antara foto latar dan PNG tersebut. Ini bukan ekstraksi subjek otomatis.
+- Pratinjau dan live wallpaper memakai renderer yang sama. Foto dipilih melalui pemilih dokumen Android dan disimpan hanya di penyimpanan privat aplikasi; ukuran gambar dibatasi untuk memory. Jam mengikuti waktu perangkat dan digambar ulang per menit ketika wallpaper terlihat.
+- **Terapkan wallpaper jam** membuka pemilih live wallpaper Android. Pilih layar kunci bila itel OS menyediakan opsi tersebut. Bila hanya ada Home/Home+Lock, perangkat tidak mendukung pemilihan Lock saja melalui cara ini. Jam bawaan lock screen mungkin tetap terlihat; aplikasi biasa tidak menghapus/mengganti jam sistem atau mengubah kunci layar. Ini bukan widget lock screen native.
+- Tidak menambahkan izin storage/kamera/internet atau aksesibilitas; tidak menampilkan isi notifikasi pada layar terkunci.
+
+### Live Activity dan gestur
+- Pengisian daya, status baterai, dan peringatan baterai lemah dapat muncul saat listener tersambung dan layar tidak terkunci. Toggle dapat dimatikan. Aktivitas tidak menggusur antrean notifikasi yang sedang dibuka.
+- Timer 1–60 menit dan stopwatch, tampilan diperbarui per detik saat bar aktif. Timer berjalan di memori selama proses aplikasi hidup, **bukan alarm andal ketika proses dihentikan atau perangkat tidur**. Popup timer dapat ditampilkan ulang dari dashboard. Bar live menutup otomatis setelah waktu tertentu dan tidak tampil saat layar terkunci.
+- Kontrol media berdasarkan MediaSession yang aktif, diakses hanya memakai izin listener yang sudah ada. Buka dari menu Live Activity; kontrol sebelumnya/berikutnya/play-pause muncul sesuai dukungan aplikasi. Tidak menambah layanan media sendiri atau memainkan musik baru.
+- Gestur pada kartu utama: tap sekali membuka antrean, dua kali membuka aplikasi jika tersedia, tahan untuk memperluas, geser horizontal untuk memutar antrean, geser atas untuk menutup. Dapat dimatikan. Haptic mengikuti pengaturan sistem.
+- Durasi animasi masuk dapat diatur 180–650 ms.
+- Panduan Spanduk OFF khusus itel P65 agar popup bawaan tidak muncul tanpa menonaktifkan izin notifikasi.
+- Widget cuaca, analog, shortcut launcher, monitor perangkat dan Bluetooth terpisah masih direncanakan; tiga widget dari v2.0 tetap ada. Efek kaca tetap simulasi transparansi/gradien.
+
+### Uji v2.1
+1. Pastikan Build APK di GitHub Actions berhasil. APK update memerlukan signing key yang sama. Jangan hapus versi lama sebelum memastikan APK baru berhasil build.
+2. Cek alur izin dan pesan WhatsApp asli. Tes antrean, reply, swipe/tap, animasi cepat/lambat dan mode privasi seperti v2.0.
+3. Buka Liquid Clock. Cek preview enam font, warna custom, ukuran/posisi, tanggal, foto JPG dan PNG transparan. Pilih live wallpaper dan verifikasi apakah itel OS menampilkan opsi lock screen. Tes jam setelah satu menit, rotasi, kunci/buka layar dan penggantian wallpaper.
+4. Uji charger tersambung/terlepas saat layar menyala, timer singkat, stopwatch mulai/jeda/reset, media aktif dengan/ tanpa aksi. Cek popup tidak mengganggu antrean notifikasi.
+5. Periksa widget v2.0 setelah ganti tema.
+6. Posisi dan dukungan wallpaper layar kunci bergantung firmware; efek jam di belakang objek memerlukan gambar foreground transparan yang sesuai.
+
+Status: pemeriksaan statis resource/struktur project dilakukan; belum dibuild APK atau diuji langsung di perangkat pada revisi ini.
