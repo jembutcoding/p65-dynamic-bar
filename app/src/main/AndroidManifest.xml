@@ -3,6 +3,13 @@
 
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
     <application
         android:allowBackup="false"
         android:icon="@drawable/ic_launcher"
@@ -18,6 +25,12 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".ReplyActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@style/ReplyTheme" />
+
         <service
             android:name=".DynamicBarService"
             android:exported="true"
@@ -28,5 +41,26 @@
             </intent-filter>
         </service>
 
+
+        <receiver android:name=".ClockGlassWidget" android:label="P65 Jam Glass" android:exported="false">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_clock_info" />
+        </receiver>
+
+        <receiver android:name=".DateGlassWidget" android:label="P65 Tanggal Glass" android:exported="false">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_date_info" />
+        </receiver>
+
+        <receiver android:name=".BatteryGlassWidget" android:label="P65 Baterai Glass" android:exported="false">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_battery_info" />
+        </receiver>
     </application>
 </manifest>

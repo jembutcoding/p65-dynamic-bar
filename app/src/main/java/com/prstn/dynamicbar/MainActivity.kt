@@ -1,12 +1,16 @@
 package com.prstn.dynamicbar
 
 import android.app.Activity
+import android.app.AlertDialog
+import android.appwidget.AppWidgetManager
+import android.content.ComponentName
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
@@ -16,12 +20,13 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
-import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.HorizontalScrollView
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Switch
@@ -43,6 +48,9 @@ class MainActivity : Activity() {
     private lateinit var summary: TextView
     private lateinit var diagnostic: TextView
     private lateinit var reconnect: Button
+    private lateinit var previewHost: LinearLayout
+    private lateinit var glassPreview: GlassNotificationView
+    private var previewType = "WA"
     private val refresh = object : Runnable {
         override fun run() {
             updateStatuses()
@@ -64,42 +72,72 @@ class MainActivity : Activity() {
         }
         val root = column().apply { setPadding(dp(20), dp(24), dp(20), dp(30)) }
 
-        root.addView(text("P65 Dynamic Bar", 27f, white, true))
-        root.addView(text("Notifikasi singkat, tepat di bagian atas layar.", 14f, muted), lp(6))
+        root.addView(text("P65 Liquid Suite", 27f, white, true))
+        root.addView(text("Personalisasi kamera depan itel P65.", 14f, muted), lp(6))
+        val targets = mutableMapOf<String, View>()
+        val nav = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(row().apply {
+                listOf("Dynamic Bar", "Tema", "Warna", "Notifikasi", "Widget", "Izin").forEach { name ->
+                    addView(button(name, false) {
+                        targets[name]?.let { target ->
+                            val rect = Rect(0, 0, target.width, target.height)
+                            root.offsetDescendantRectToMyCoords(target, rect)
+                            scroll.smoothScrollTo(0, rect.top)
+                        }
+                    }, LinearLayout.LayoutParams(-2, dp(44)).apply { rightMargin = dp(6) })
+                }
+            })
+        }
+        root.addView(nav, lp(10))
         val hero = card().apply { setPadding(dp(16), dp(17), dp(16), dp(17)) }
         summary = text("", 15f, mint, true)
         hero.addView(summary)
-        hero.addView(text("Pratinjau dynamic bar", 12f, muted, true), lp(18))
+        hero.addView(text("Pratinjau Liquid Glass", 13f, white, true), lp(18))
         val phone = column().apply {
-            background = shape(Color.rgb(11, 20, 27), 22, outline)
-            setPadding(dp(9), dp(10), dp(9), dp(10))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.rgb(53, 118, 128), Color.rgb(40, 51, 83), Color.rgb(95, 51, 93))
+            ).apply { cornerRadius = dp(23).toFloat() }
+            setPadding(dp(6), dp(12), dp(6), dp(15))
         }
         val notch = View(this).apply { background = shape(Color.BLACK, 10) }
-        phone.addView(notch, LinearLayout.LayoutParams(dp(12), dp(12)).apply { gravity = Gravity.CENTER_HORIZONTAL })
-        val preview = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = shape(Color.rgb(5, 9, 13), 22, Color.rgb(45, 66, 74))
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-        }
-        val avatar = text("WA", 12f, Color.rgb(7, 31, 29), true).apply {
-            gravity = Gravity.CENTER
-            background = shape(mint, 14)
-        }
-        preview.addView(avatar, LinearLayout.LayoutParams(dp(38), dp(38)))
-        val body = column().apply { setPadding(dp(11), 0, 0, 0) }
-        body.addView(text("WhatsApp", 11f, mint, true))
-        body.addView(text("Pesan baru", 15f, white, true), lp(2))
-        body.addView(text("Halo! Terima kasih sudah mencoba.", 12f, muted).apply {
-            maxLines = 1; ellipsize = TextUtils.TruncateAt.END
-        }, lp(2))
-        preview.addView(body, LinearLayout.LayoutParams(0, -2, 1f))
-        phone.addView(preview, lp(9))
+        phone.addView(notch, LinearLayout.LayoutParams(dp(11), dp(11)).apply { gravity = Gravity.CENTER_HORIZONTAL })
+        previewHost = column()
+        phone.addView(previewHost, lp(10))
+        refreshGlassPreview("WA")
         hero.addView(phone, lp(10))
         val tests = row()
         tests.addView(button("Tes WhatsApp", true) { test("WA") }, weight())
         tests.addView(button("Tes Instagram", false) { test("IG") }, weight(8))
         hero.addView(tests, lp(13))
+        hero.addView(button("Tes 3 notifikasi sekaligus", false) { DynamicBarOverlay.testQueue(this) }, lp(6))
+        val themeChoice = choice("Tema", GlassAppearance.KEY_THEME, GlassThemes.presets.map { it.label }) {
+            refreshGlassPreview(previewType); GlassWidgets.refreshAll(this)
+        }
+        targets["Tema"] = themeChoice
+        hero.addView(themeChoice, lp(10))
+        val colorChoice = button("Pilih warna aksen kustom", false) { chooseColor() }
+        targets["Warna"] = colorChoice
+        hero.addView(colorChoice, lp(6))
+        hero.addView(button("Gunakan warna bawaan tema", false) {
+            prefs.edit().remove(GlassAppearance.KEY_COLOR).apply()
+            refreshGlassPreview(previewType); GlassWidgets.refreshAll(this)
+        }, lp(4))
+
+        hero.addView(slider("Kepekatan kaca", GlassAppearance.KEY_OPACITY,
+            GlassAppearance.DEFAULT_OPACITY, 100, GlassAppearance.MIN_OPACITY, "%") {
+                glassPreview.updateAppearance(GlassAppearance.load(prefs))
+            }, lp(10))
+        hero.addView(slider("Kilau kaca", GlassAppearance.KEY_SHINE,
+            GlassAppearance.DEFAULT_SHINE, 100, 0, "%") {
+                glassPreview.updateAppearance(GlassAppearance.load(prefs))
+            }, lp(4))
+        hero.addView(button("Reset efek kaca", false) {
+            prefs.edit().remove(GlassAppearance.KEY_OPACITY).remove(GlassAppearance.KEY_SHINE).remove(GlassAppearance.KEY_THEME).remove(GlassAppearance.KEY_COLOR).apply()
+            GlassWidgets.refreshAll(this)
+            recreate()
+        }, lp(8))
         root.addView(hero, lp(22))
 
         section(root, "Izin & koneksi", "Dua izin diperlukan untuk menampilkan notifikasi dari aplikasi lain.")
@@ -115,7 +153,7 @@ class MainActivity : Activity() {
 
         listenerStatus = text("", 13f, amber, true)
         root.addView(permissionCard(
-            "Akses notifikasi", "Memproses notifikasi WhatsApp dan Instagram secara lokal. Tidak menyimpan isi pesan.",
+            "Akses notifikasi", "Memproses notifikasi aplikasi yang kamu pilih secara lokal. Isi dan antrean pesan hanya berada di memori.",
             listenerStatus, "Buka akses notifikasi"
         ) { openListenerSettings() }, lp(10))
         reconnect = button("Sambungkan ulang layanan", false) {
@@ -123,6 +161,7 @@ class MainActivity : Activity() {
             Toast.makeText(this, if (ok) "Permintaan koneksi dikirim. Tunggu status layanan." else "Berikan akses notifikasi terlebih dahulu.", Toast.LENGTH_LONG).show()
             updateStatuses()
         }
+        targets["Izin"] = overlayStatus
         root.addView(reconnect, lp(10))
         root.addView(button("Tampilkan daftar akses notifikasi", false) {
             openSettings(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS), appInfo())
@@ -138,23 +177,41 @@ class MainActivity : Activity() {
 
         section(root, "Personalisasi", "Atur posisi, waktu tampil, dan aplikasi yang memicu bar.")
         val style = card()
+        targets["Dynamic Bar"] = style
         style.addView(switch("Aktifkan Dynamic Bar", DynamicBarOverlay.KEY_ENABLED, true) {
             if (!it) DynamicBarOverlay.dismiss()
         })
+        style.addView(switch("Sejajarkan ke area kamera", DynamicBarOverlay.KEY_CAMERA, true))
+        style.addView(text("P65: pusat layar sebagai cadangan. Android dapat membatasi area kamera/status bar.", 12f, muted))
+        style.addView(choice("Animasi masuk", DynamicBarOverlay.KEY_ANIMATION, DynamicBarOverlay.animationLabels) {}, lp(8))
         style.addView(slider("Jarak dari atas", DynamicBarOverlay.KEY_OFFSET_Y, 8, 96, 0, " dp"), lp(8))
+        style.addView(slider("Geser kiri / kanan", DynamicBarOverlay.KEY_OFFSET_X, 0, 60, -60, " dp"), lp(5))
         line(style)
         style.addView(slider("Durasi notifikasi", DynamicBarOverlay.KEY_DURATION, 5, 10, 2, " detik"))
         line(style)
-        style.addView(switch("WhatsApp / Business", DynamicBarOverlay.KEY_WA, true))
-        style.addView(switch("Instagram", DynamicBarOverlay.KEY_IG, true))
-        style.addView(switch("Tampilkan isi pesan", DynamicBarOverlay.KEY_MESSAGE, true))
+        style.addView(switch("Antrean ikon setelah pop-up", DynamicBarOverlay.KEY_QUEUE, true))
+        val sourceButton = button("Pilih aplikasi notifikasi (${AppSources.selected(prefs).size})", false) {}
+        sourceButton.setOnClickListener { chooseSources(sourceButton) }
+        targets["Notifikasi"] = sourceButton
+        style.addView(sourceButton, lp(8))
+        style.addView(text("Sentuh bar untuk membuka antrean, lalu pilih Balas langsung jika tersedia.", 12f, muted), lp(6))
+        style.addView(switch("Tampilkan isi pesan", DynamicBarOverlay.KEY_MESSAGE, true) { DynamicBarOverlay.dismiss() })
         style.addView(text("Bar otomatis disembunyikan saat layar terkunci.", 12f, muted), lp(5))
         style.addView(button("Reset posisi & durasi", false) {
             prefs.edit().putInt(DynamicBarOverlay.KEY_OFFSET_Y, 8)
-                .putInt(DynamicBarOverlay.KEY_DURATION, 5).apply()
+                .putInt(DynamicBarOverlay.KEY_DURATION, 5).putInt(DynamicBarOverlay.KEY_OFFSET_X, 0).apply()
             recreate()
         }, lp(12))
         root.addView(style, lp(10))
+
+        section(root, "Widget Liquid Glass", "Tambahkan widget asli ke layar utama itel P65.")
+        val widgets = card()
+        targets["Widget"] = widgets
+        widgets.addView(button("Tambah widget jam digital", true) { pinWidget(ClockGlassWidget::class.java) })
+        widgets.addView(button("Tambah widget tanggal", false) { pinWidget(DateGlassWidget::class.java) }, lp(7))
+        widgets.addView(button("Tambah widget baterai", false) { pinWidget(BatteryGlassWidget::class.java) }, lp(7))
+        widgets.addView(text("Jika tombol pin tidak didukung launcher, tahan layar utama, buka Widget, lalu pilih P65. Widget baterai bisa disentuh untuk refresh.", 12f, muted), lp(9))
+        root.addView(widgets, lp(10))
 
         section(root, "Diagnostik", "Gunakan hasil tes untuk membedakan masalah izin dan layanan.")
         val diag = card()
@@ -165,7 +222,7 @@ class MainActivity : Activity() {
         }, lp(12))
         diag.addView(text("Jika layanan sering terputus, periksa pembatasan baterai dan aktivitas latar belakang di Info aplikasi. Opsi ini tidak mengubah izin secara otomatis.", 12f, muted), lp(8))
         root.addView(diag, lp(10))
-        root.addView(text("P65 Dynamic Bar  •  v1.1", 12f, muted).apply { gravity = Gravity.CENTER }, lp(26))
+        root.addView(text("P65 Liquid Suite  •  v2.0 beta", 12f, muted).apply { gravity = Gravity.CENTER }, lp(26))
         scroll.addView(root)
         setContentView(scroll)
         updateStatuses()
@@ -209,7 +266,20 @@ class MainActivity : Activity() {
         diagnostic.text = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})\nOverlay: ${if (overlay) "Diizinkan" else "Tidak diizinkan"}\nListener: ${if (connected) "Terhubung" else "Belum terhubung"}\nHasil overlay: ${BarState.lastOverlay}"
     }
 
+    private fun refreshGlassPreview(type: String) {
+        previewType = type
+        glassPreview = GlassNotificationView(
+            this, type, if (type == "IG") "Instagram" else "WhatsApp",
+            if (type == "IG") "Nadia" else "Raka",
+            if (type == "IG") "Hai! Aku baru kirim foto." else "Sampai ketemu nanti!",
+            GlassAppearance.load(prefs)
+        )
+        previewHost.removeAllViews()
+        previewHost.addView(glassPreview, lp())
+    }
+
     private fun test(type: String) {
+        if (type != previewType) refreshGlassPreview(type)
         if (!Settings.canDrawOverlays(this)) {
             Toast.makeText(this, "Aktifkan izin tampil di atas aplikasi.", Toast.LENGTH_LONG).show()
             return
@@ -219,6 +289,65 @@ class MainActivity : Activity() {
             Toast.makeText(this, result, Toast.LENGTH_LONG).show()
             updateStatuses()
         }
+    }
+
+    private fun choice(label: String, key: String, options: List<String>, changed: (Int) -> Unit): Button {
+        val selected = prefs.getInt(key, 0).coerceIn(0, options.lastIndex)
+        val b = button("$label  •  ${options[selected]}", false) {}
+        b.setOnClickListener {
+            AlertDialog.Builder(this).setTitle(label)
+                .setSingleChoiceItems(options.toTypedArray(), prefs.getInt(key, 0).coerceIn(0, options.lastIndex)) { dialog, which ->
+                    prefs.edit().putInt(key, which).apply()
+                    b.text = "$label  •  ${options[which]}"
+                    changed(which); dialog.dismiss()
+                }.setNegativeButton("Batal", null).show()
+        }
+        return b
+    }
+
+    private fun chooseColor() {
+        val entry = EditText(this).apply {
+            hint = "#36D9C5"
+            setSingleLine()
+            val current = GlassAppearance.load(prefs).customColor
+            if (current != null) setText(String.format("#%06X", current and 0xFFFFFF))
+        }
+        val dialog = AlertDialog.Builder(this).setTitle("Warna aksen (HEX RGB)")
+            .setView(entry).setNegativeButton("Batal", null).setPositiveButton("Terapkan", null).create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val hex = entry.text.toString().trim().removePrefix("#")
+                if (!hex.matches(Regex("[0-9a-fA-F]{6}"))) { entry.error = "Gunakan 6 digit HEX"; return@setOnClickListener }
+                prefs.edit().putInt(GlassAppearance.KEY_COLOR, hex.toInt(16)).apply()
+                refreshGlassPreview(previewType); GlassWidgets.refreshAll(this)
+                dialog.dismiss()
+            }
+        }
+        dialog.show()
+    }
+
+    private fun chooseSources(button: Button) {
+        val apps = AppSources.catalog(this)
+        val selected = AppSources.selected(prefs).toMutableSet()
+        val checked = apps.map { it.pkg in selected }.toBooleanArray()
+        AlertDialog.Builder(this).setTitle("Aplikasi yang diizinkan")
+            .setMultiChoiceItems(apps.map { it.name }.toTypedArray(), checked) { _, index, on ->
+                if (on) selected.add(apps[index].pkg) else selected.remove(apps[index].pkg)
+            }.setNegativeButton("Batal", null).setPositiveButton("Simpan") { _, _ ->
+                prefs.edit().putStringSet(AppSources.KEY_APPS, selected.toSet()).apply()
+                button.text = "Pilih aplikasi notifikasi (${selected.size})"
+                DynamicBarOverlay.dismiss()
+            }.show()
+    }
+
+    private fun pinWidget(provider: Class<*>) {
+        val manager = AppWidgetManager.getInstance(this)
+        if (manager.isRequestPinAppWidgetSupported) {
+            try {
+                if (manager.requestPinAppWidget(ComponentName(this, provider), null, null)) return
+            } catch (_: RuntimeException) { }
+        }
+        Toast.makeText(this, "Tahan layar utama > Widget > P65 Liquid Suite.", Toast.LENGTH_LONG).show()
     }
 
     private fun openListenerSettings() {
@@ -295,7 +424,7 @@ class MainActivity : Activity() {
                 updateStatuses()
             }
         }
-    private fun slider(label: String, key: String, default: Int, maxValue: Int, minValue: Int, unit: String): LinearLayout =
+    private fun slider(label: String, key: String, default: Int, maxValue: Int, minValue: Int, unit: String, changed: (Int) -> Unit = {}): LinearLayout =
         column().apply {
             val initial = prefs.getInt(key, default).coerceIn(minValue, maxValue)
             val labelView = text("$label  •  $initial$unit", 14f, white, true)
@@ -308,7 +437,10 @@ class MainActivity : Activity() {
                     override fun onProgressChanged(bar: SeekBar?, value: Int, fromUser: Boolean) {
                         val actual = value + minValue
                         labelView.text = "$label  •  $actual$unit"
-                        if (fromUser) prefs.edit().putInt(key, actual).apply()
+                        if (fromUser) {
+                            prefs.edit().putInt(key, actual).apply()
+                            changed(actual)
+                        }
                     }
                     override fun onStartTrackingTouch(bar: SeekBar?) {}
                     override fun onStopTrackingTouch(bar: SeekBar?) {}

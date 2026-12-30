@@ -9,4 +9,11 @@
         <item name="android:colorAccent">#68DFC5</item>
         <item name="android:windowActionModeOverlay">true</item>
     </style>
+    <style name="ReplyTheme" parent="@android:style/Theme.Material.Dialog.NoActionBar">
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowMinWidthMajor">85%</item>
+        <item name="android:windowMinWidthMinor">90%</item>
+        <item name="android:colorAccent">#68DFC5</item>
+    </style>
 </resources>
