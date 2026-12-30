@@ -1,6 +1,11 @@
 package com.prstn.dynamicbar
 
 import android.content.Context
+import android.app.ActivityManager
+import android.media.AudioManager
+import android.media.AudioDeviceInfo
+import android.graphics.drawable.BitmapDrawable
+import android.net.TrafficStats
 import android.content.Intent
 import android.content.IntentFilter
 import android.media.MediaMetadata
@@ -19,7 +24,9 @@ data class LiveCard(
     val value: () -> String,
     val actions: List<LiveAction> = emptyList(),
     val timeoutMs: Long = 8000L,
-    val requiresListener: Boolean = false
+    val requiresListener: Boolean = false,
+    val refreshMs: Long = 0L,
+    val artwork: android.graphics.drawable.Drawable? = null
 )
 
 /** In-process live activities. Does not take a wake lock or run in the lock screen. */
@@ -77,7 +84,7 @@ object LiveActivities {
             Toast.makeText(app, "Belum ada timer aktif.", Toast.LENGTH_SHORT).show(); return
         }
         DynamicBarOverlay.showLive(app, LiveCard("Timer", { format(timerEnd - SystemClock.elapsedRealtime() + 999L) },
-            listOf(LiveAction("Hentikan") { stopTimer() }), 60000L), true)
+            listOf(LiveAction("Hentikan") { stopTimer() }), 60000L, refreshMs=1000L), true)
     }
     fun stopTimer() { timerDone?.let { main.removeCallbacks(it) }; timerDone = null; timerEnd = 0L; DynamicBarOverlay.dismissLive("Timer") }
 
@@ -91,7 +98,48 @@ object LiveActivities {
                     else stopwatchStart = SystemClock.elapsedRealtime()
                 },
                 LiveAction("Reset") { stopwatchStart = 0L; stopwatchElapsed = 0L }
-            ), 60000L), true)
+            ), 60000L, refreshMs=1000L), true)
+    }
+
+    fun deviceSnapshot(context: Context) {
+        val app=context.applicationContext
+        val state=try { app.registerReceiver(null,IntentFilter(Intent.ACTION_BATTERY_CHANGED)) } catch (_:RuntimeException) { null }
+        val raw=state?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE,Int.MIN_VALUE) ?: Int.MIN_VALUE
+        val memory=ActivityManager.MemoryInfo()
+        app.getSystemService(ActivityManager::class.java)?.getMemoryInfo(memory)
+        val used=if(memory.totalMem>0) ((memory.totalMem-memory.availMem)*100/memory.totalMem).coerceIn(0,100) else -1
+        val temp=if(raw!=Int.MIN_VALUE) String.format(Locale.ROOT,"%.1f°C",raw/10f) else "—"
+        DynamicBarOverlay.showLive(app,LiveCard("Monitor perangkat",{ "Suhu baterai $temp • RAM ${if(used>=0)"$used%" else "—"}" }),true)
+    }
+    fun audioSnapshot(context: Context) {
+        val app=context.applicationContext
+        val manager=app.getSystemService(AudioManager::class.java) ?: return
+        val maximum=manager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val volume=manager.getStreamVolume(AudioManager.STREAM_MUSIC)*100/maximum
+        val bluetooth=try { manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+            it.type==AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || it.type==AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+        } } catch (_:RuntimeException) { false }
+        DynamicBarOverlay.showLive(app,LiveCard("Audio",{ "Volume media $volume% • ${if(bluetooth)"Audio Bluetooth tersedia" else "Audio perangkat"}" }),true)
+    }
+    fun networkSpeed(context: Context) {
+        val app=context.applicationContext
+        var previous=TrafficStats.getTotalRxBytes()+TrafficStats.getTotalTxBytes()
+        var at=SystemClock.elapsedRealtime()
+        var rate="Mengukur…"
+        DynamicBarOverlay.showLive(app,LiveCard("Kecepatan jaringan",{
+            val now=SystemClock.elapsedRealtime()
+            val rx=TrafficStats.getTotalRxBytes();val tx=TrafficStats.getTotalTxBytes()
+            if(rx<0 || tx<0) "Tidak tersedia" else {
+                val sum=rx+tx
+                val elapsed=now-at
+                if(elapsed>=900) {
+                    val kbps=(sum-previous).coerceAtLeast(0)*1000.0/elapsed/1024.0
+                    rate=String.format(Locale.ROOT,"%.1f KB/s total",kbps)
+                    previous=sum;at=now
+                }
+                rate
+            }
+        },timeoutMs=20000L,refreshMs=2000L),true)
     }
 
     fun showMusic(context: Context) {
@@ -133,6 +181,12 @@ object LiveActivities {
         if (supports(PlaybackState.ACTION_SKIP_TO_NEXT)) controls += LiveAction("Berikutnya") {
             try { controller.transportControls.skipToNext() } catch (_: RuntimeException) { }
         }
-        DynamicBarOverlay.showLive(app, LiveCard("Now Playing", { detail() }, controls, 30000L, true), true)
+        val prefs=app.getSharedPreferences(DynamicBarOverlay.PREFS_NAME,Context.MODE_PRIVATE)
+        val art=if(Performance.eco(prefs,app)) null else try {
+            val bitmap=controller.metadata?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+                ?: controller.metadata?.getBitmap(MediaMetadata.METADATA_KEY_ART)
+            bitmap?.let { NotificationOptions.thumbnail(app,BitmapDrawable(app.resources,it)) }
+        } catch (_:RuntimeException) { null }
+        DynamicBarOverlay.showLive(app, LiveCard("Now Playing", { detail() }, controls, 30000L, true, 2000L,art), true)
     }
 }

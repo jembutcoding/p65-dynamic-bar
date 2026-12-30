@@ -9,6 +9,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
 import android.widget.RemoteViews
+import android.graphics.Bitmap
+import android.graphics.Canvas
 
 object GlassWidgets {
     private val backgrounds = intArrayOf(
@@ -27,10 +29,29 @@ object GlassWidgets {
             }
         }
     }
+    private var renderedStyle: GlassAppearance? = null
+    private var renderedBitmap: Bitmap? = null
+
+    private fun material(style: GlassAppearance): Bitmap {
+        renderedBitmap?.let { if (renderedStyle == style) return it }
+        // Fixed small size keeps each RemoteViews bitmap under ~320 KiB.
+        val bitmap = Bitmap.createBitmap(360, 216, Bitmap.Config.ARGB_8888)
+        val glass = LiquidGlassDrawable(1.5f, style.accent("WA"), style, 24f)
+        glass.setBounds(0, 0, bitmap.width, bitmap.height)
+        glass.draw(Canvas(bitmap))
+        renderedStyle = style
+        renderedBitmap = bitmap
+        return bitmap
+    }
+
     fun base(context: Context, layout: Int): RemoteViews {
-        val style = GlassAppearance.load(context.getSharedPreferences(DynamicBarOverlay.PREFS_NAME, Context.MODE_PRIVATE))
+        val style = GlassAppearance.load(context.getSharedPreferences(DynamicBarOverlay.PREFS_NAME, Context.MODE_PRIVATE), context)
         return RemoteViews(context.packageName, layout).apply {
-            setImageViewResource(R.id.widget_bg, backgrounds[style.theme])
+            try {
+                setImageViewBitmap(R.id.widget_bg, material(style))
+            } catch (_: RuntimeException) {
+                setImageViewResource(R.id.widget_bg, backgrounds[style.theme])
+            }
             setTextColor(R.id.widget_caption, style.accent("WA"))
         }
     }

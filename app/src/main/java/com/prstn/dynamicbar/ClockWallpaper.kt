@@ -40,6 +40,7 @@ object ClockSettings {
     const val TWELVE_HOUR = "twelve_hour"
     const val DARKEN = "photo_darken"
     const val DEPTH = "depth_enabled"
+    const val SMART_DEPTH = "smart_depth_v3"
     const val REVISION = "asset_revision"
     val fonts = listOf("Modern Light", "Bold Rounded", "Condensed", "Elegant Serif", "Monospace", "Classic")
     val styles = listOf("Solid", "Soft Glass", "Outline", "Gradient")
@@ -57,10 +58,10 @@ object ClockSettings {
 /** User-selected images are stored only in private app storage, at a bounded resolution. */
 object ClockAssets {
     fun file(context: Context, foreground: Boolean) = File(context.filesDir, if (foreground) "clock_foreground.png" else "clock_wallpaper.jpg")
-    fun importImage(context: Context, uri: Uri, foreground: Boolean): Boolean {
+    @Synchronized fun importImage(context: Context, uri: Uri, foreground: Boolean): Boolean {
         var bitmap: Bitmap? = null
         try {
-            val longestSide = 1800
+            val longestSide = 1440
             val decoded = if (Build.VERSION.SDK_INT >= 28) {
                 ImageDecoder.decodeBitmap(ImageDecoder.createSource(context.contentResolver, uri)) { decoder, info, _ ->
                     val w = info.size.width.coerceAtLeast(1)
@@ -91,6 +92,7 @@ object ClockAssets {
             } catch (_: Exception) {
                 target.failWrite(stream); return false
             }
+            if (!foreground) AtomicFile(file(context, true)).delete()
             bump(context)
             return true
         } catch (_: Exception) {
@@ -101,10 +103,29 @@ object ClockAssets {
             bitmap?.recycle()
         }
     }
-    fun remove(context: Context, foreground: Boolean) {
+    @Synchronized fun remove(context: Context, foreground: Boolean) {
         AtomicFile(file(context, foreground)).delete()
+        if (!foreground) AtomicFile(file(context, true)).delete()
         bump(context)
     }
+    @Synchronized fun saveSmartLayer(context: Context, bitmap: Bitmap, expectedRevision: Long): Boolean {
+        val settings = ClockSettings.prefs(context)
+        if (settings.getLong(ClockSettings.REVISION,0L) != expectedRevision || !file(context,false).exists()) return false
+        if (!bitmap.hasAlpha()) return false
+        val target = AtomicFile(file(context,true))
+        return try {
+            val stream = target.startWrite()
+            try {
+                if (!bitmap.compress(Bitmap.CompressFormat.PNG,100,stream)) {
+                    target.failWrite(stream); false
+                } else {
+                    target.finishWrite(stream); settings.edit().putBoolean(ClockSettings.DEPTH,true).apply()
+                    bump(context); true
+                }
+            } catch (_: Exception) { target.failWrite(stream); false }
+        } catch (_: Exception) { false }
+    }
+
     private fun bump(context: Context) {
         val p = ClockSettings.prefs(context)
         p.edit().putLong(ClockSettings.REVISION, p.getLong(ClockSettings.REVISION, 0L) + 1).apply()
@@ -119,13 +140,22 @@ class ClockWallpaperRenderer(private val context: Context) {
     private var foreground: Bitmap? = null
     private var revision = Long.MIN_VALUE
 
-    private fun loadIfNeeded() {
+    private fun decodeBounded(file: File, width: Int, height: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath,bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        val desired = maxOf(width,height).coerceAtLeast(320)
+        while (maxOf(bounds.outWidth,bounds.outHeight)/(sample*2) >= desired) sample *= 2
+        return BitmapFactory.decodeFile(file.absolutePath,BitmapFactory.Options().apply { inSampleSize = sample })
+    }
+    private fun loadIfNeeded(width: Int, height: Int) {
         val next = p.getLong(ClockSettings.REVISION, 0L)
         if (next == revision) return
         release()
         revision = next
-        background = try { BitmapFactory.decodeFile(ClockAssets.file(context, false).absolutePath) } catch (_: Exception) { null } catch (_: OutOfMemoryError) { null }
-        foreground = try { BitmapFactory.decodeFile(ClockAssets.file(context, true).absolutePath) } catch (_: Exception) { null } catch (_: OutOfMemoryError) { null }
+        background = try { decodeBounded(ClockAssets.file(context,false),width,height) } catch (_: Exception) { null } catch (_: OutOfMemoryError) { null }
+        foreground = try { decodeBounded(ClockAssets.file(context,true),width,height) } catch (_: Exception) { null } catch (_: OutOfMemoryError) { null }
     }
 
     fun release() {
@@ -145,7 +175,7 @@ class ClockWallpaperRenderer(private val context: Context) {
 
     fun draw(c: Canvas, width: Int, height: Int, now: Date = Date()) {
         if (width <= 0 || height <= 0) return
-        loadIfNeeded()
+        loadIfNeeded(width,height)
         val w = width.toFloat(); val h = height.toFloat()
         paint.style = Paint.Style.FILL; paint.alpha = 255
         if (background != null) {
@@ -210,7 +240,7 @@ class ClockWallpaperRenderer(private val context: Context) {
             c.drawText(label, cx, baseline + fm.descent + w * 0.063f, paint)
         }
         // A chosen transparent PNG is the foreground layer and can cover the clock.
-        // No automated subject extraction; use a PNG matching the wallpaper framing.
+        // The PNG is either generated on demand by Smart Depth or chosen manually.
         if (p.getBoolean(ClockSettings.DEPTH, true) && foreground != null) centerCrop(c, foreground!!, w, h)
     }
 }
@@ -238,10 +268,10 @@ class ClockWallpaperService : WallpaperService() {
         }
         override fun onVisibilityChanged(visible: Boolean) {
             active = visible
-            if (visible) renderAndSchedule() else handler.removeCallbacks(redraw)
+            if (visible) renderAndSchedule() else { handler.removeCallbacks(redraw); renderer.release() }
         }
         override fun onSurfaceDestroyed(holder: SurfaceHolder) {
-            surfaceReady = false; handler.removeCallbacks(redraw); super.onSurfaceDestroyed(holder)
+            surfaceReady = false; handler.removeCallbacks(redraw); renderer.release(); super.onSurfaceDestroyed(holder)
         }
         override fun onSharedPreferenceChanged(p: SharedPreferences, key: String?) {
             if (active) handler.post(redraw)

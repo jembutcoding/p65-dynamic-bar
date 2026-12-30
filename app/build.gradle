@@ -11,8 +11,8 @@ android {
         applicationId "com.prstn.dynamicbar"
         minSdk 26
         targetSdk 34
-        versionCode 5
-        versionName "2.1-beta"
+        versionCode = (System.getenv("P65_VERSION_CODE") ?: "7").toInteger()
+        versionName = (System.getenv("P65_VERSION_NAME") ?: "3.0-alpha.2")
     }
 
     buildTypes {
@@ -33,4 +33,5 @@ android {
 
 dependencies {
     implementation 'androidx.core:core-ktx:1.13.1'
+    implementation 'com.google.android.gms:play-services-mlkit-subject-segmentation:16.0.0-beta1'
 }

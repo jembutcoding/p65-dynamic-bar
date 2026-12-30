@@ -66,12 +66,15 @@ class ClockEditorActivity : Activity() {
         photoStatus = label("", 12f, false, muted)
         assets.addView(photoStatus, lp(6))
         refreshPhotoStatus()
-        assets.addView(button("Pilih foto latar", false) { pick(false) }, lp(9))
-        assets.addView(button("Pilih PNG objek transparan", false) { pick(true) }, lp(6))
+        assets.addView(button("Pilih wallpaper", true) { pick(false) }, lp(9))
+        assets.addView(toggle("Smart Depth otomatis", ClockSettings.SMART_DEPTH, true), lp(4))
+        assets.addView(button("Deteksi ulang objek", false) { runSmartDepth() }, lp(6))
+        assets.addView(label("JPG, PNG, WebP. Model dipakai hanya saat foto dipilih atau deteksi ulang. Unduhan model pertama melalui Google Play services mungkin diperlukan.", 12f, false, muted), lp(5))
+        assets.addView(button("Layer manual (opsional)", false) { pick(true) }, lp(6))
         assets.addView(toggle("Objek di depan jam", ClockSettings.DEPTH, true), lp(4))
-        assets.addView(label("Untuk efek jam di belakang subjek, gunakan PNG transparan dengan komposisi yang sama seperti foto latar.", 12f, false, muted), lp(4))
-        assets.addView(button("Hapus layer depan", false) { ClockAssets.remove(this, true); refreshPhotoStatus(); preview.invalidate() }, lp(7))
-        assets.addView(button("Gunakan wallpaper abstrak", false) { ClockAssets.remove(this, false); refreshPhotoStatus(); preview.invalidate() }, lp(4))
+        assets.addView(label("Jika deteksi otomatis gagal, gunakan layer transparan manual yang memiliki framing sama.", 12f, false, muted), lp(4))
+        assets.addView(button("Hapus layer depan", false) { if (!importing) { ClockAssets.remove(this, true); refreshPhotoStatus(); preview.invalidate() } }, lp(7))
+        assets.addView(button("Gunakan wallpaper abstrak", false) { if (!importing) { ClockAssets.remove(this, false); refreshPhotoStatus(); preview.invalidate() } }, lp(4))
         assets.addView(slider("Gelapkan foto", ClockSettings.DARKEN, 10, 0, 60, "%"), lp(8))
         root.addView(assets, lp(18))
 
@@ -106,7 +109,7 @@ class ClockEditorActivity : Activity() {
         setContentView(ScrollView(this).apply { setBackgroundColor(bg); addView(root) })
     }
     override fun onResume() { super.onResume(); handler.removeCallbacks(tick); handler.post(tick); refreshPhotoStatus() }
-    override fun onPause() { handler.removeCallbacks(tick); super.onPause() }
+    override fun onPause() { handler.removeCallbacks(tick); renderer.release(); super.onPause() }
     override fun onDestroy() { renderer.release(); super.onDestroy() }
 
     private fun applyWallpaper() {
@@ -137,14 +140,32 @@ class ClockEditorActivity : Activity() {
         importing = true
         photoStatus.text = "Mengimpor foto…"
         val app = applicationContext
+        val auto = requestCode == 2201 && p.getBoolean(ClockSettings.SMART_DEPTH,true)
         Thread {
             val success = ClockAssets.importImage(app, uri, requestCode == 2202)
+            val detail = if (success && auto) SmartDepth.generate(app)
+                else if (success) "Foto diperbarui." else "Gagal membaca foto. Gunakan gambar yang valid."
             runOnUiThread {
                 importing = false
                 if (!isDestroyed) {
                     refreshPhotoStatus()
                     preview.invalidate()
-                    Toast.makeText(this, if (success) "Foto diperbarui." else "Gagal membaca foto. Gunakan gambar yang valid; layer depan harus transparan.", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, detail, Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
+    }
+    private fun runSmartDepth() {
+        if (importing) return
+        importing = true; photoStatus.text = "Mendeteksi objek sekali…"
+        val app = applicationContext
+        Thread {
+            val result = SmartDepth.generate(app)
+            runOnUiThread {
+                importing = false
+                if (!isDestroyed) {
+                    refreshPhotoStatus(); preview.invalidate()
+                    Toast.makeText(this,result,Toast.LENGTH_LONG).show()
                 }
             }
         }.start()

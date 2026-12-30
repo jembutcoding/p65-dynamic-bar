@@ -23,7 +23,7 @@ class ReplyActivity : Activity() {
         val item = DynamicBarOverlay.replyItem(this, key)
         if (item == null) { DynamicBarOverlay.finishReply(this, false); finish(); return }
         val prefs = getSharedPreferences(DynamicBarOverlay.PREFS_NAME, MODE_PRIVATE)
-        val style = GlassAppearance.load(prefs)
+        val style = GlassAppearance.load(prefs, this)
         val reveal = prefs.getBoolean(DynamicBarOverlay.KEY_MESSAGE, true)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL

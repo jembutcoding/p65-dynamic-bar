@@ -1,6 +1,7 @@
 package com.prstn.dynamicbar
 
 import android.app.KeyguardManager
+import android.app.ActivityOptions
 import android.app.Notification
 import android.app.PendingIntent
 import android.app.RemoteInput
@@ -31,6 +32,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.animation.PathInterpolator
+import android.view.animation.OvershootInterpolator
 import android.widget.ImageView
 import android.text.TextUtils
 import android.widget.LinearLayout
@@ -45,7 +47,8 @@ data class InboxItem(
     val message: String,
     val icon: Drawable?,
     val open: PendingIntent?,
-    val reply: Notification.Action?
+    val reply: Notification.Action?,
+    val avatar: Drawable? = null
 )
 
 class DynamicBarService : NotificationListenerService() {
@@ -80,6 +83,7 @@ class DynamicBarService : NotificationListenerService() {
     override fun onListenerDisconnected() {
         BarState.connected = false
         recent.clear()
+        NotificationOptions.clearHistory()
         DynamicBarOverlay.dismiss()
         unregisterScreenReceiver()
         super.onListenerDisconnected()
@@ -87,6 +91,7 @@ class DynamicBarService : NotificationListenerService() {
     override fun onDestroy() {
         BarState.connected = false
         recent.clear()
+        NotificationOptions.clearHistory()
         DynamicBarOverlay.dismiss()
         unregisterScreenReceiver()
         super.onDestroy()
@@ -102,7 +107,7 @@ class DynamicBarService : NotificationListenerService() {
         sbn ?: return
         if (sbn.packageName == packageName) return
         val prefs = getSharedPreferences(DynamicBarOverlay.PREFS_NAME, MODE_PRIVATE)
-        if (!prefs.getBoolean(DynamicBarOverlay.KEY_ENABLED, true) ||
+        if (prefs.getBoolean(Performance.KEY_GAME,false) || !prefs.getBoolean(DynamicBarOverlay.KEY_ENABLED, true) ||
             sbn.packageName !in AppSources.selected(prefs)) return
         if (DynamicBarOverlay.privateScreen(this)) return
         val n = sbn.notification ?: return
@@ -132,7 +137,14 @@ class DynamicBarService : NotificationListenerService() {
             val label = action.title?.toString()?.lowercase().orEmpty()
             textInput && (isReply || label.contains("reply") || label.contains("balas"))
         }
-        DynamicBarOverlay.enqueue(this, InboxItem(sbn.key, source, sender.ifEmpty { source.name }, message, icon, n.contentIntent, reply))
+        val avatar = if (prefs.getBoolean(NotificationOptions.KEY_AVATAR,false) && !Performance.eco(prefs,this) &&
+            prefs.getBoolean(DynamicBarOverlay.KEY_MESSAGE,true)) {
+            try { NotificationOptions.thumbnail(this,n.getLargeIcon()?.loadDrawable(this)) }
+            catch (_:RuntimeException) { null }
+        } else null
+        val item=InboxItem(sbn.key,source,sender.ifEmpty { source.name },message,icon,n.contentIntent,reply,avatar)
+        NotificationOptions.add(prefs,item)
+        DynamicBarOverlay.enqueue(this,item)
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
@@ -156,6 +168,7 @@ object DynamicBarOverlay {
     const val KEY_IG = "instagram_enabled"
     const val KEY_MESSAGE = "message_preview_enabled"
     val animationLabels = listOf("Pop-up dari kamera", "Meluncur ke kiri", "Meluncur ke kanan", "Melebar dari tengah", "Fade lembut")
+    const val KEY_SPRING = "entry_spring_v3"
 
     private enum class Mode { HIDDEN, POPUP, COMPACT, EXPANDED, REPLY, LIVE }
     private val main = Handler(Looper.getMainLooper())
@@ -181,11 +194,16 @@ object DynamicBarOverlay {
     fun enqueue(context: Context, item: InboxItem) {
         val app = context.applicationContext
         main.post {
-            if (privateScreen(app) || !Settings.canDrawOverlays(app) || !prefs(app).getBoolean(KEY_ENABLED, true)) {
+            if (privateScreen(app) || prefs(app).getBoolean(Performance.KEY_GAME,false) || !Settings.canDrawOverlays(app) || !prefs(app).getBoolean(KEY_ENABLED, true)) {
                 clear(); return@post
             }
             queue[item.key] = item
             if (queue.size > 20) queue.remove(queue.keys.first())
+            val prioritized=NotificationOptions.prioritized(prefs(app))
+            if (item.source.pkg in prioritized && mode != Mode.EXPANDED && mode != Mode.REPLY) {
+                val ordered=queue.values.sortedByDescending { it.source.pkg in prioritized }
+                queue.clear();ordered.forEach { queue[it.key]=it }
+            }
             if (mode == Mode.REPLY) return@post
             demoMode = false
             demo.clear()
@@ -227,7 +245,7 @@ object DynamicBarOverlay {
     fun showLive(context: Context, card: LiveCard, manual: Boolean) {
         val app = context.applicationContext
         main.post {
-            if (privateScreen(app) || !Settings.canDrawOverlays(app) || !prefs(app).getBoolean(KEY_ENABLED, true)) {
+            if (privateScreen(app) || prefs(app).getBoolean(Performance.KEY_GAME,false) || !Settings.canDrawOverlays(app) || !prefs(app).getBoolean(KEY_ENABLED, true)) {
                 if (manual) Toast.makeText(app, "Aktifkan Dynamic Bar dan izin overlay.", Toast.LENGTH_SHORT).show()
                 return@post
             }
@@ -262,6 +280,7 @@ object DynamicBarOverlay {
 
     private fun present(app: Context, next: Mode, animate: Boolean, callback: ((String) -> Unit)? = null) {
         fun result(text: String) { BarState.lastOverlay = text; callback?.invoke(text) }
+        if (prefs(app).getBoolean(Performance.KEY_GAME,false)) { clear(); result("Game Mode aktif; bar dijeda."); return }
         if (!Settings.canDrawOverlays(app)) { clear(); result("Gagal: izin overlay belum aktif."); return }
         if (privateScreen(app)) { clear(); result("Ditunda: layar mati atau terkunci."); return }
         if ((next == Mode.LIVE && liveCard == null) || (next != Mode.LIVE && entries().isEmpty())) { clear(); return }
@@ -277,8 +296,14 @@ object DynamicBarOverlay {
             val wm = requireNotNull(context.getSystemService(WindowManager::class.java))
             val metrics = if (Build.VERSION.SDK_INT >= 30) wm.currentWindowMetrics else null
             val screenWidth = metrics?.bounds?.width() ?: context.resources.displayMetrics.widthPixels
-            val width = minOf((screenWidth - dp(context, 20)).coerceAtLeast(dp(context, 160)), dp(context, if (next == Mode.COMPACT) 238 else 360))
-            val style = GlassAppearance.load(p)
+            val available = (screenWidth - dp(context, 12)).coerceAtLeast(dp(context, 160))
+            val preferred = (screenWidth * Performance.width(p) / 100).coerceIn(minOf(dp(context, 188),available), available)
+            val width = when(next) {
+                Mode.COMPACT -> minOf(available, dp(context, 238))
+                Mode.EXPANDED -> minOf(available, maxOf(preferred, dp(context, 300)))
+                else -> preferred
+            }
+            val style = GlassAppearance.load(p, app)
             val content = when (next) {
                 Mode.EXPANDED -> expanded(context, app, style)
                 Mode.COMPACT -> compact(context, app, style)
@@ -332,10 +357,10 @@ object DynamicBarOverlay {
             val guard = object : Runnable {
                 override fun run() {
                     if (view !== content) return
-                    if (privateScreen(app) || !Settings.canDrawOverlays(app) ||
+                    if (privateScreen(app) || p.getBoolean(Performance.KEY_GAME,false) || !Settings.canDrawOverlays(app) ||
                         (!demoMode && (!p.getBoolean(KEY_ENABLED, true) ||
                             (next != Mode.LIVE || liveCard?.requiresListener == true) && !PermissionState.listenerGranted(app)))) clear()
-                    else main.postDelayed(this, 250L)
+                    else main.postDelayed(this, if (Performance.eco(p,app)) 850L else 450L)
                 }
             }
             privacyTask = guard; main.post(guard)
@@ -357,7 +382,12 @@ object DynamicBarOverlay {
         }
         target.animate().alpha(1f).scaleX(1f).scaleY(1f).translationX(0f).translationY(0f)
             .setDuration(prefs(context).getInt(KEY_ANIMATION_SPEED, 370).coerceIn(180, 650).toLong())
-            .setInterpolator(PathInterpolator(0.18f, 1f, 0.30f, 1f)).start()
+            .setInterpolator(
+                if (selection != 4 && prefs(context).getBoolean(KEY_SPRING, true) &&
+                    !Performance.eco(prefs(context),context) && GlassQuality.from(prefs(context).getInt(GlassAppearance.KEY_QUALITY, 1)) != GlassQuality.LITE)
+                    OvershootInterpolator(0.80f)
+                else PathInterpolator(0.18f, 1f, 0.30f, 1f)
+            ).start()
     }
     private fun closeAnimated(target: View) {
         if (view !== target) return
@@ -379,13 +409,13 @@ object DynamicBarOverlay {
         val (title, msg) = visibleText(app, first)
         return LinearLayout(c).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            val primary = GlassNotificationView(c, first.source.short, first.source.name, title, msg, style, first.icon,
+            val primary = GlassNotificationView(c, first.source.short, first.source.name, title, msg, style, if(prefs(app).getBoolean(KEY_MESSAGE,true)) first.avatar ?: first.icon else first.icon,
                 onOpen = { present(app, Mode.EXPANDED, false) },
                 onClose = if (list.size == 1) ({ _: View -> removeLocal(app, first.key) }) else null
             )
             attachGestures(primary, app, first)
             addView(primary, LinearLayout.LayoutParams(0, -2, 1f))
-            if (list.size > 1) {
+            if (list.size > 1 && (Performance.width(prefs(app)) >= 78)) {
                 val side = LinearLayout(c).apply {
                     orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                     setPadding(dp(c, 4), dp(c, 4), dp(c, 4), dp(c, 4))
@@ -393,8 +423,8 @@ object DynamicBarOverlay {
                     setOnClickListener { present(app, Mode.EXPANDED, false) }
                     contentDescription = "Buka antrean, ${list.size} notifikasi"
                 }
-                list.drop(1).take(2).forEach { item -> side.addView(queueIcon(c, item, style), LinearLayout.LayoutParams(dp(c, 32), dp(c, 32))) }
-                if (list.size > 3) side.addView(label(c, "+${list.size - 3}", 12f, true).apply { gravity = Gravity.CENTER },
+                list.drop(1).take(if(Performance.width(prefs(app)) < 90) 1 else 2).forEach { item -> side.addView(queueIcon(c, item, style), LinearLayout.LayoutParams(dp(c, 32), dp(c, 32))) }
+                if (list.size > (if(Performance.width(prefs(app)) < 90) 2 else 3)) side.addView(label(c, "+${list.size - (if(Performance.width(prefs(app)) < 90) 2 else 3)}", 12f, true).apply { gravity = Gravity.CENTER },
                     LinearLayout.LayoutParams(dp(c, 30), dp(c, 32)))
                 addView(side, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(c, 4) })
             }
@@ -414,10 +444,10 @@ object DynamicBarOverlay {
             override fun onDoubleTap(e: MotionEvent): Boolean {
                 if (!target.isAttachedToWindow) return false
                 haptic()
-                if (item.open != null) openItem(app, item.key) else present(app, Mode.EXPANDED, false)
+                gestureAction(app,item,prefs(app).getInt(NotificationOptions.KEY_DOUBLE_TAP,0))
                 return true
             }
-            override fun onLongPress(e: MotionEvent) { if (target.isAttachedToWindow) { haptic(); present(app, Mode.EXPANDED, false) } }
+            override fun onLongPress(e: MotionEvent) { if (target.isAttachedToWindow) { haptic(); gestureAction(app,item,prefs(app).getInt(NotificationOptions.KEY_LONG_PRESS,2)) } }
             override fun onFling(e1: MotionEvent?, e2: MotionEvent, velocityX: Float, velocityY: Float): Boolean {
                 if (e1 == null || !target.isAttachedToWindow) return false
                 val dx = e2.x - e1.x; val dy = e2.y - e1.y
@@ -441,12 +471,27 @@ object DynamicBarOverlay {
         target.setOnTouchListener { _, event -> detector.onTouchEvent(event); true }
     }
 
+    private fun gestureAction(app: Context,item: InboxItem,action: Int) {
+        if(privateScreen(app)){clear();return}
+        if(demoMode){ present(app,Mode.EXPANDED,false);return }
+        when(action.coerceIn(0,3)) {
+            0 -> openItem(app,item.key)
+            1 -> openLauncher(app,item)
+            2 -> present(app,Mode.EXPANDED,false)
+            3 -> clear()
+        }
+    }
+
     private fun livePanel(c: Context, card: LiveCard, style: GlassAppearance): View {
         val root = LinearLayout(c).apply {
             orientation = LinearLayout.VERTICAL; setPadding(dp(c, 14), dp(c, 10), dp(c, 14), dp(c, 10))
             background = LiquidGlassDrawable(c.resources.displayMetrics.density, style.accent("WA"), style)
         }
         val header = LinearLayout(c).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        card.artwork?.let { art ->
+            header.addView(ImageView(c).apply { setImageDrawable(art);scaleType=ImageView.ScaleType.CENTER_CROP },
+                LinearLayout.LayoutParams(dp(c,40),dp(c,40)).apply { rightMargin=dp(c,8) })
+        }
         header.addView(label(c, card.title, 13f, true).apply { setTextColor(style.accent("WA")) }, LinearLayout.LayoutParams(0, -2, 1f))
         header.addView(action(c, "×") { clear() }, LinearLayout.LayoutParams(dp(c, 44), dp(c, 40)))
         root.addView(header)
@@ -462,13 +507,17 @@ object DynamicBarOverlay {
             }
             root.addView(controls)
         }
-        val task = object : Runnable {
-            override fun run() {
-                if (view !== root) return
-                detail.text = card.value(); main.postDelayed(this, 1000L)
+        if(card.refreshMs > 0) {
+            val interval=card.refreshMs.coerceAtLeast(1000L)
+            val task=object:Runnable {
+                override fun run() {
+                    if(view !== root) return
+                    detail.text=card.value()
+                    main.postDelayed(this,interval)
+                }
             }
+            liveTask=task; main.postDelayed(task,interval)
         }
-        liveTask = task; main.postDelayed(task, 1000L)
         return root
     }
 
@@ -496,11 +545,14 @@ object DynamicBarOverlay {
         val list = LinearLayout(c).apply { orientation = LinearLayout.VERTICAL }
         entries().values.toList().forEach { item ->
             val (title, msg) = visibleText(app, item)
-            list.addView(GlassNotificationView(c, item.source.short, item.source.name, title, msg, style, item.icon,
+            list.addView(GlassNotificationView(c, item.source.short, item.source.name, title, msg, style, if(prefs(app).getBoolean(KEY_MESSAGE,true)) item.avatar ?: item.icon else item.icon,
                 onOpen = if (item.open != null) ({ _: View -> openItem(app, item.key) }) else null,
                 onClose = { removeLocal(app, item.key) }), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(c, 7) })
             val buttons = LinearLayout(c).apply { orientation = LinearLayout.HORIZONTAL }
-            if (item.open != null) buttons.addView(action(c, "Buka aplikasi") { openItem(app, item.key) }, LinearLayout.LayoutParams(0, dp(c, 40), 1f))
+            if (!demoMode) {
+                if (item.open != null) buttons.addView(action(c, "Buka pesan") { openItem(app, item.key) }, LinearLayout.LayoutParams(0, dp(c, 44), 1f))
+                buttons.addView(action(c, "Buka aplikasi") { openLauncher(app, item) }, LinearLayout.LayoutParams(0, dp(c, 44), 1f))
+            }
             if (!demoMode && item.reply != null) buttons.addView(action(c, "Balas langsung") { beginReply(app, item.key) }, LinearLayout.LayoutParams(0, dp(c, 40), 1f))
             if (buttons.childCount > 0) list.addView(buttons)
         }
@@ -526,9 +578,36 @@ object DynamicBarOverlay {
     private fun openItem(app: Context, key: String) {
         val item = entries()[key] ?: return
         if (privateScreen(app)) { clear(); return }
-        try { item.open?.send(); clear() }
-        catch (_: PendingIntent.CanceledException) { Toast.makeText(app, "Notifikasi sudah tidak aktif.", Toast.LENGTH_SHORT).show() }
-        catch (_: SecurityException) { Toast.makeText(app, "Android menolak tindakan.", Toast.LENGTH_SHORT).show() }
+        if (demoMode || view?.isAttachedToWindow != true) return
+        val pending = item.open
+        if (pending == null || pending.creatorPackage != item.source.pkg) {
+            openLauncher(app,item)
+            return
+        }
+        try {
+            // Only on direct user interaction with a visible notification.
+            val options = if (Build.VERSION.SDK_INT >= 34) ActivityOptions.makeBasic()
+                .setPendingIntentBackgroundActivityStartMode(ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED).toBundle() else null
+            pending.send(app,0,null,null,null,null,options)
+            // A successful dispatch does not prove that the OEM allowed the activity launch.
+            // Keep the queue available for the explicit app-launch fallback.
+            Toast.makeText(app,"Permintaan buka pesan dikirim.",Toast.LENGTH_SHORT).show()
+        } catch (_: PendingIntent.CanceledException) { openLauncher(app,item) }
+          catch (_: RuntimeException) { openLauncher(app,item) }
+    }
+    private fun openLauncher(app: Context, item: InboxItem) {
+        if (privateScreen(app) || demoMode || view?.isAttachedToWindow != true) return
+        try {
+            val intent = app.packageManager.getLaunchIntentForPackage(item.source.pkg)
+            if (intent == null) {
+                Toast.makeText(app,"Aplikasi tidak memiliki halaman utama yang dapat dibuka.",Toast.LENGTH_LONG).show()
+                return
+            }
+            app.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            Toast.makeText(app,"Permintaan buka aplikasi dikirim.",Toast.LENGTH_SHORT).show()
+        } catch (_: RuntimeException) {
+            Toast.makeText(app,"Android membatasi pembukaan aplikasi. Buka aplikasi dari layar utama.",Toast.LENGTH_LONG).show()
+        }
     }
 
     fun replyItem(context: Context, key: String): InboxItem? {
